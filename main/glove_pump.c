@@ -1,20 +1,28 @@
 /*
  * glove-pump — ESP32-C3 pump/valve controller over the native USB serial port.
  *
- * Outputs (high = device enabled):
- *   GPIO0  valve              low  = suction pump -> output
- *                             high = compression pump -> output
- *   GPIO1  compression pump
- *   GPIO2  suction pump
+ * Rig, second generation ("one-pump box"): one pump moves the air and two
+ * solenoid valves pick the path. The PCB's three drivers kept their wiring, so
+ * the roles moved with the hardware:
  *
- * Three states, each a valve position plus a pump. Whether a given valve level
- * routes suction or compression is an assumption about the rig - `set gpio 0
- * high|low` moves the valve on its own, with no pump, so it can be checked.
- * only pump-running combinations that exist:
+ *   GPIO0  pump               was the valve driver:     high = pump running
+ *   GPIO1  compression valve  was the compression pump: high = open
+ *   GPIO2  suction valve      was the suction pump:     high = open
  *
- *   off          valve 0  comp 0  suct 0
- *   suction      valve 0  comp 0  suct 1
- *   compression  valve 1  comp 1  suct 0
+ * All three are AO3400A low-side switches with a 10k pull-down on the gate, so
+ * high = device on. With one pump, having both valves open shorts its outlet
+ * back to its inlet, so the pair always has exactly one side open while the
+ * pump runs.
+ *
+ * Only these combinations exist:
+ *
+ *   off          comp 0  suct 0  pump 0
+ *   suction      comp 0  suct 1  pump 1
+ *   compression  comp 1  suct 0  pump 1
+ *
+ * Whether a valve wants to be energised for its own path is an assumption about
+ * the box: `set gpio 1|2 high|low` drives each valve on its own with the pump
+ * stopped, so it can be checked.
  *
  * Input:
  *   GPIO3  glove sensor, ADC1 channel 3 — `A3` on a Super Mini. Voltage divider:
@@ -35,10 +43,10 @@
  * Commands (case-insensitive):
  *   off | suction | compression   go to that state
  *   toggle                        off -> suction -> compression -> off
- *   set gpio 0|1|2 high|low       raw pin access; the two pumps can never be
- *                                 high together, and the valve moves only when
- *                                 you set it (0 = valve on its own)
- *   hold <ohms> | hold 12k        closed loop: pulse the pumps to keep the
+ *   set gpio 0|1|2 high|low       raw pin access: 0 pump, 1 compression valve,
+ *                                 2 suction valve. Raising a valve closes the
+ *                                 other; the pump is left alone
+ *   hold <ohms> | hold 12k        closed loop: pulse the pump to keep the
  *   hold off                      sensor near a target the host sets. Any
  *                                 manual command takes the rig back
  *   status                        report state, pins, sensor and hold
@@ -70,9 +78,9 @@
 #include "freertos/task.h"
 #include "soc/soc_caps.h"
 
-#define PIN_VALVE GPIO_NUM_0
-#define PIN_COMP  GPIO_NUM_1
-#define PIN_SUCT  GPIO_NUM_2
+#define PIN_PUMP  GPIO_NUM_0    /* was the valve on the two-pump box */
+#define PIN_VCOMP GPIO_NUM_1    /* was the compression pump */
+#define PIN_VSUCT GPIO_NUM_2    /* was the suction pump */
 #define PIN_SENSE GPIO_NUM_3
 
 /* Sensor front end. ADC1 only: the C3's ADC2 is not supported by the ADC driver
@@ -93,8 +101,8 @@
 #if !SOC_ADC_DIG_SUPPORTED_UNIT(SENSE_UNIT)
 #error "SENSE_UNIT is not supported by the ADC driver on this target"
 #endif
-_Static_assert(PIN_SENSE != PIN_VALVE && PIN_SENSE != PIN_COMP && PIN_SENSE != PIN_SUCT,
-               "the sensor and a pump cannot share a pin");
+_Static_assert(PIN_SENSE != PIN_PUMP && PIN_SENSE != PIN_VCOMP && PIN_SENSE != PIN_VSUCT,
+               "the sensor and an output cannot share a pin");
 /* On the ESP32-C3, ADC1 channel N is GPIO N (soc/adc_channel.h), so the pin and
  * the channel must move together. Change one and you'd silently read a floating
  * pad: watch for mv=0/mv=3300, which looks exactly like bad wiring.
@@ -103,11 +111,11 @@ _Static_assert(PIN_SENSE != PIN_VALVE && PIN_SENSE != PIN_COMP && PIN_SENSE != P
 _Static_assert((int)SENSE_UNIT == (int)ADC_UNIT_1 && (int)SENSE_CHANNEL == (int)PIN_SENSE,
                "SENSE_CHANNEL must be the ADC1 channel for PIN_SENSE (C3: channel == GPIO)");
 
-/* Hold: keep the sensor near a target the host sets. The pumps are on/off, so
+/* Hold: keep the sensor near a target the host sets. The pump is on/off, so
  * this is a deadband plus dwell times, not PID - the leak does the work in the
- * other direction for free, so only one pump ever fires per target and a small
- * overshoot decays back on its own. All knobs in ms: a bite shorter than the
- * pump's spin-up is wasted, one longer than needed overshoots the band. */
+ * other direction for free, so only one direction ever runs per target and a
+ * small overshoot decays back on its own. All knobs in ms: a bite shorter than
+ * the pump's spin-up is wasted, one longer than needed overshoots the band. */
 #define HOLD_DEADBAND_OHMS 1000     /* +/- 1 kOhm, as asked for */
 #define HOLD_MIN_OHMS      1000     /* sane targets only */
 #define HOLD_MAX_OHMS      100000   /* above this the tap is within a few mV of the
@@ -124,12 +132,12 @@ static const char *TAG = "glove-pump";
 
 typedef struct {
     const char *name;
-    bool valve, comp, suct;
+    bool pump, comp, suct;
 } pump_state_t;
 
 static const pump_state_t STATES[] = {
     { "off",         false, false, false },
-    { "suction",     false, false, true  },
+    { "suction",     true,  false, true  },
     { "compression", true,  true,  false },
 };
 #define N_STATES ((int)(sizeof(STATES) / sizeof(STATES[0])))
@@ -146,17 +154,17 @@ static void reply(const char *fmt, ...)
     fflush(stdout);
 }
 
-/* Break-before-make: everything low, then the valve, then the pumps — the valve
- * is never switched while a pump is running, and the two pumps are never both
- * high, not even for microseconds. */
-static void write_pins(bool valve, bool comp, bool suct)
+/* Break-before-make: pump off, then the valve pair, then the pump on. The pump
+ * never runs while a valve moves, and the two valves are never both open, not
+ * even for microseconds - that pair shorts the pump's outlet to its inlet. */
+static void write_pins(bool pump, bool comp, bool suct)
 {
-    gpio_set_level(PIN_VALVE, 0);
-    gpio_set_level(PIN_COMP, 0);
-    gpio_set_level(PIN_SUCT, 0);
-    gpio_set_level(PIN_VALVE, valve);
-    gpio_set_level(PIN_COMP, comp);
-    gpio_set_level(PIN_SUCT, suct);
+    gpio_set_level(PIN_PUMP, 0);
+    gpio_set_level(PIN_VCOMP, 0);
+    gpio_set_level(PIN_VSUCT, 0);
+    gpio_set_level(PIN_VCOMP, comp);
+    gpio_set_level(PIN_VSUCT, suct);
+    gpio_set_level(PIN_PUMP, pump);
 }
 
 /* --- glove sensor: 3.3 V --[13 kOhm]-- tap --[R_var]-- GND, tap on GPIO3 --- */
@@ -325,9 +333,9 @@ static int action_state(action_t a)
     return a == ACT_SUCTION ? 1 : a == ACT_COMPRESSION ? 2 : 0;
 }
 
-/* Stop holding and drop the pumps. Caller must not hold the lock.
- * Does NOT touch the pins when no hold is running: a manual `set gpio 1 low`
- * must keep the valve where it is, and a no-op cancel would clear it. */
+/* Stop holding and drop the pump. Caller must not hold the lock.
+ * Does NOT touch the pins when no hold is running: a hand-set valve position
+ * must survive a no-op cancel. */
 static void hold_cancel(void)
 {
     if (!hold_lock) {
@@ -358,7 +366,7 @@ static void hold_step(void)
     sense_read(&raw, &mv);
 
     if (mv < 0) {
-        ESP_LOGW(TAG, "hold off: sensor unreadable, pumps stopped");
+        ESP_LOGW(TAG, "hold off: sensor unreadable, pump stopped");
         hold_target = 0;
         hold_stalled = true;
     } else {
@@ -372,7 +380,7 @@ static void hold_step(void)
             /* Pumping, still outside the band, and getting nowhere: blocked line,
              * dead pump, kinked tube. Being *inside* the band is not a stall, it's
              * the loop working - holding there means the error stops improving. */
-            ESP_LOGW(TAG, "hold stalled at %d ohms (target %d), pumps stopped",
+            ESP_LOGW(TAG, "hold stalled at %d ohms (target %d), pump stopped",
                      ohms, hold_target);
             hold_target = 0;
             hold_stalled = true;
@@ -382,7 +390,7 @@ static void hold_step(void)
         hold_apply(&hold_st, hold_next(&hold_cfg, &hold_st, hold_target,
                                        ohms_from_mv(mv), now), now);
         const pump_state_t *s = &STATES[action_state(hold_st.action)];
-        write_pins(s->valve, s->comp, s->suct);
+        write_pins(s->pump, s->comp, s->suct);
     } else {
         hold_st.action = ACT_OFF;
         write_pins(false, false, false);
@@ -401,14 +409,14 @@ static void hold_task(void *arg)
 }
 
 /* Index into STATES matching the pads, or -1 for a combination the named states
- * don't cover (reachable only by raw "set gpio 0 ..."). */
+ * don't cover (reachable by raw "set gpio ..."). */
 static int current_state(void)
 {
-    bool valve = gpio_get_level(PIN_VALVE);
-    bool comp = gpio_get_level(PIN_COMP);
-    bool suct = gpio_get_level(PIN_SUCT);
+    bool pump = gpio_get_level(PIN_PUMP);
+    bool comp = gpio_get_level(PIN_VCOMP);
+    bool suct = gpio_get_level(PIN_VSUCT);
     for (int i = 0; i < N_STATES; i++) {
-        if (STATES[i].valve == valve && STATES[i].comp == comp && STATES[i].suct == suct) {
+        if (STATES[i].pump == pump && STATES[i].comp == comp && STATES[i].suct == suct) {
             return i;
         }
     }
@@ -429,31 +437,31 @@ static void status(void)
     }
     int err = hold_target ? hold_err : 0;
     int ohms = mv < 0 ? -1 : ohms_from_mv(mv);
-    int valve = gpio_get_level(PIN_VALVE);
-    int comp = gpio_get_level(PIN_COMP);
-    int suct = gpio_get_level(PIN_SUCT);
+    int pump = gpio_get_level(PIN_PUMP);
+    int comp = gpio_get_level(PIN_VCOMP);
+    int suct = gpio_get_level(PIN_VSUCT);
     xSemaphoreGive(hold_lock);
 
     reply("OK %s gpio0=%d gpio1=%d gpio2=%d adc=%d mv=%d r=%d hold=%s err=%+d",
-          i < 0 ? "raw" : STATES[i].name, valve, comp, suct, raw, mv, ohms, hold, err);
+          i < 0 ? "raw" : STATES[i].name, pump, comp, suct, raw, mv, ohms, hold, err);
 }
 
 static void go_to_state(int i)
 {
-    write_pins(STATES[i].valve, STATES[i].comp, STATES[i].suct);
+    write_pins(STATES[i].pump, STATES[i].comp, STATES[i].suct);
     status();
 }
 
-/* Raw pin access. Raising a pump drops the other one — that is the only rule the
- * hardware needs. The valve is NOT driven from here: which pump a given valve
- * level routes is an assumption about the rig, and this is the handle for
- * checking it. The named states still set all three pins (a state means a valve
- * position plus a pump); the hold loop sets all three too, because it needs a
- * known pumping direction. */
+/* Raw pin access. Raising a valve closes the other one - that is the rule the
+ * hardware needs, since both open shorts the pump's outlet to its inlet. The
+ * pump is not driven from here: whether a valve wants to be energised for its
+ * path is an assumption about the box, and this is the handle for checking it.
+ * The named states and the hold loop set all three pins, because they need a
+ * known direction. */
 static void set_pin(int pin, bool high)
 {
-    if (high && (pin == PIN_COMP || pin == PIN_SUCT)) {
-        gpio_set_level(pin == PIN_COMP ? PIN_SUCT : PIN_COMP, 0);
+    if (high && (pin == PIN_VCOMP || pin == PIN_VSUCT)) {
+        gpio_set_level(pin == PIN_VCOMP ? PIN_VSUCT : PIN_VCOMP, 0);
     }
     gpio_set_level(pin, high);
 }
@@ -465,25 +473,25 @@ static void set_pin(int pin, bool high)
 static void selftest(void)
 {
     for (int i = 0; i < N_STATES; i++) {
-        write_pins(STATES[i].valve, STATES[i].comp, STATES[i].suct);
-        bool valve = gpio_get_level(PIN_VALVE);
-        bool comp = gpio_get_level(PIN_COMP);
-        bool suct = gpio_get_level(PIN_SUCT);
-        if (valve != STATES[i].valve || comp != STATES[i].comp || suct != STATES[i].suct) {
-            ESP_LOGE(TAG, "SELFTEST FAIL %s: got valve=%d comp=%d suct=%d, want %d/%d/%d",
-                     STATES[i].name, valve, comp, suct,
-                     STATES[i].valve, STATES[i].comp, STATES[i].suct);
+        write_pins(STATES[i].pump, STATES[i].comp, STATES[i].suct);
+        bool pump = gpio_get_level(PIN_PUMP);
+        bool comp = gpio_get_level(PIN_VCOMP);
+        bool suct = gpio_get_level(PIN_VSUCT);
+        if (pump != STATES[i].pump || comp != STATES[i].comp || suct != STATES[i].suct) {
+            ESP_LOGE(TAG, "SELFTEST FAIL %s: got pump=%d comp=%d suct=%d, want %d/%d/%d",
+                     STATES[i].name, pump, comp, suct,
+                     STATES[i].pump, STATES[i].comp, STATES[i].suct);
             return;
         }
         if (comp && suct) {
-            ESP_LOGE(TAG, "SELFTEST FAIL %s: both pumps high", STATES[i].name);
+            ESP_LOGE(TAG, "SELFTEST FAIL %s: both valves open", STATES[i].name);
             return;
         }
     }
-    for (int pin = PIN_COMP; pin <= PIN_SUCT; pin++) {
+    for (int pin = PIN_VCOMP; pin <= PIN_VSUCT; pin++) {
         set_pin(pin, true);
-        if (gpio_get_level(PIN_COMP) && gpio_get_level(PIN_SUCT)) {
-            ESP_LOGE(TAG, "SELFTEST FAIL raw gpio%d: both pumps high", pin);
+        if (gpio_get_level(PIN_VCOMP) && gpio_get_level(PIN_VSUCT)) {
+            ESP_LOGE(TAG, "SELFTEST FAIL raw gpio%d: both valves open", pin);
             return;
         }
     }
@@ -494,13 +502,13 @@ static void selftest(void)
 static int parse_pin(const char *s)
 {
     if (!strcmp(s, "0") || !strcmp(s, "gpio0") || !strcmp(s, "gpio_0")) {
-        return PIN_VALVE;
+        return PIN_PUMP;
     }
     if (!strcmp(s, "1") || !strcmp(s, "gpio1") || !strcmp(s, "gpio_1")) {
-        return PIN_COMP;
+        return PIN_VCOMP;
     }
     if (!strcmp(s, "2") || !strcmp(s, "gpio2") || !strcmp(s, "gpio_2")) {
-        return PIN_SUCT;
+        return PIN_VSUCT;
     }
     return -1;
 }
@@ -630,7 +638,7 @@ static void console_init(void)
  * gpio_get_level() reads back 0 for ever. The boot selftest and status() report
  * the real pad level, so both directions must be enabled. */
 static const gpio_config_t gpio_pins_cfg = {
-    .pin_bit_mask = (1ULL << PIN_VALVE) | (1ULL << PIN_COMP) | (1ULL << PIN_SUCT),
+    .pin_bit_mask = (1ULL << PIN_PUMP) | (1ULL << PIN_VCOMP) | (1ULL << PIN_VSUCT),
     .mode = GPIO_MODE_INPUT_OUTPUT,
     .pull_up_en = GPIO_PULLUP_DISABLE,
     .pull_down_en = GPIO_PULLDOWN_DISABLE,

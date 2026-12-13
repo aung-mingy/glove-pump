@@ -3,25 +3,32 @@
 ESP32-C3 firmware that takes commands over its **native USB serial port** and drives a
 pump/valve rig. Two host clients are included: a CLI and a desktop app.
 
+This branch (`two-valves`) is for the **second-generation box**: one pump moves the air and
+two solenoid valves pick the path. The PCB's three drivers kept their wiring, so the roles
+moved with the hardware:
+
 ```
-host  ──USB CDC-ACM──▶  ESP32-C3  ──▶  GPIO0  valve
- glove_pump.py                  ──▶  GPIO1  compression pump
- glove_pump_app.py              ──▶  GPIO2  suction pump
+host  ──USB CDC-ACM──▶  ESP32-C3  ──▶  GPIO0  pump               (was the valve)
+ glove_pump.py                  ──▶  GPIO1  compression valve  (was the compression pump)
+ glove_pump_app.py              ──▶  GPIO2  suction valve      (was the suction pump)
 ```
 
-## Three states
+`main` is the two-pump box, `one-pump` the single-valve sketch (wrong model — ignore it).
 
-The valve always follows the running pump, so only these pump-running combinations exist:
+## Two states
 
-| State | GPIO0 valve | GPIO1 compression | GPIO2 suction | What it does |
+One pump, so the valve pair always has exactly one side open while it runs:
+
+| State | GPIO0 pump | GPIO1 comp valve | GPIO2 suct valve | What it does |
 |---|---|---|---|---|
-| `off` | 0 | 0 | 0 | everything off |
-| `suction` | 0 | 0 | 1 | valve sends the suction pump to the output, suction pump on |
-| `compression` | 1 | 0→1 | 0 | valve sends the compression pump to the output, compression pump on |
+| `off` | 0 | 0 | 0 | everything off, both valves shut |
+| `suction` | 1 | 0 | 1 | suction valve open, pump on |
+| `compression` | 1 | 1 | 0 | compression valve open, pump on |
 
-Startup is `off`. **The two pumps are never both high**, not even for microseconds, and the
-valve is never switched while a pump is running (everything drops, then the valve moves,
-then the pump starts).
+Startup is `off`. **The two valves are never both open**, not even for microseconds — that
+would short the pump's outlet back to its inlet — and the pump is stopped before either valve
+moves (write_pins(): pump off, valves, pump on). Both valves closed with the pump running is
+deadheaded, and only raw `set gpio` can produce it.
 
 ## Commands
 
@@ -33,36 +40,38 @@ hold=<target|off|stalled> err=<signed ohms>` or `ERR <reason>`, where `<state>` 
 | Command | Effect |
 |---|---|
 | `off` | all pins low |
-| `suction` | GPIO2 high, valve low |
-| `compression` | GPIO0 and GPIO1 high |
+| `suction` | pump high, suction valve open, compression valve shut |
+| `compression` | pump high, compression valve open, suction valve shut |
 | `toggle` | next state: off → suction → compression → off |
-| `set gpio 0 high\|low` | raw valve control |
-| `set gpio 1 high\|low` | raw compression pump; raising it drops GPIO2, nothing else |
-| `set gpio 2 high\|low` | raw suction pump; raising it drops GPIO1, nothing else |
-| `hold <ohms>`, `hold 12k` | closed loop: pulse the pumps to keep the sensor at that target |
+| `set gpio 0 high\|low` | raw pump control; the valves are left where they are |
+| `set gpio 1 high\|low` | raw compression valve; opening it closes GPIO2, pump untouched |
+| `set gpio 2 high\|low` | raw suction valve; opening it closes GPIO1, pump untouched |
+| `hold <ohms>`, `hold 12k` | closed loop: pulse the pump to keep the sensor at that target |
 | `hold off` | stop holding (any manual command does this too) |
 | `status` | report state, pins, sensor and hold, change nothing |
 
 The named states are the intended interface; the app's three big buttons use only those. Its
-**Manual:** boxes are the raw route — one checkbox per line (valve, compression, suction), each
-sending `set gpio 0|1|2 high|low`. The boxes display what the board reports, not what you
-clicked, so the safety rules stay in one place: raising a pump on the board drops the other one
-and the valve is **not** touched, so the box for the pump that got dropped clears itself on the
-reply. `set gpio 0 high|low` moves the valve on its own, with no pump running — that is the
-handle for checking which pump a given valve level actually routes, since that mapping is an
-assumption about the rig and not something the firmware can know. Nothing is enforced in the
-app: the rule lives on the board, for every client.
-Lowering a pin is local — which is how you reach a valve-only `raw` combination.
+**Manual:** boxes are the raw route — one checkbox per line (pump, comp valve, suct valve),
+each sending `set gpio 0|1|2 high|low`. The boxes display what the board reports, not what you
+clicked, so the rules stay in one place: opening a valve on the board closes the other one, and
+the pump is **not** touched, so the box for the valve that got closed clears itself on the
+reply. `set gpio 1|2 high|low` moves one valve on its own, with no pump running — that is the
+handle for checking which way each valve actually routes, since that mapping is an assumption
+about the box and not something the firmware can know. Nothing is enforced in the app: the rule
+lives on the board, for every client. Lowering a pin is local — which is how you reach the
+`raw` combinations the states don't cover (pump with both valves shut, one valve open with the
+pump off).
 
 ## Hold
 
 `hold 12k` keeps the sensor near 12000 Ω by pulsing the pumps. `hold off` — or any manual
 command — stops it.
 
-The pumps are on/off, so this is a deadband plus dwell times, not PID. `HOLD_DEADBAND_OHMS` is
-1000 (the ±1 kΩ asked for), and the loop only ever runs the pump that pushes R toward the
-target: when a bite overshoots, the leak brings R back by itself, so the valve never flips
-per cycle. Deadband and dwell are all `#define`s at the top of `main/glove_pump.c`:
+The pump is on/off, so this is a deadband plus dwell times, not PID. `HOLD_DEADBAND_OHMS` is
+1000 (the ±1 kΩ asked for), and the loop only ever pushes R toward the target one way: when a
+bite overshoots, the leak brings R back by itself, so the valve pair only swaps when the error
+changes sign, never per cycle. Deadband and dwell are all `#define`s at the top of
+`main/glove_pump.c`:
 
 | Knob | Default | What it's for |
 |---|---|---|
@@ -81,14 +90,14 @@ about 13 % of ticks — a fast pump means shorter bites.
 
 It runs on the board, in its own task, not on the host: the laptop can sleep, the USB can
 re-enumerate, and the glove keeps holding. The loop sets all three pins itself — a state means
-a valve position *plus* a pump, and the hold needs a known pumping direction, so it overrides
-whatever the valve was left on. Safety, because a stuck loop with a live pump is the failure
-that matters:
+a valve pair *plus* the pump, and the hold needs a known direction, so it overrides whatever
+the valves were left on. Safety, because a stuck loop with a live pump is the failure that
+matters:
 
-- the sensor is unreadable (`r=-1`) → hold stops, pumps off, and it says so rather than
+- the sensor is unreadable (`r=-1`) → hold stops, pump off, and it says so rather than
   pumping blind;
 - pumping while still outside the band and making no progress for `HOLD_STALL_MS` (15 s) →
-  `hold=stalled`, pumps off (blocked line, dead pump, kinked tube). Being *inside* the band
+  `hold=stalled`, pump off (blocked line, dead pump, kinked tube). Being *inside* the band
   is not a stall — that's the loop working;
 - targets are limited to 1 kΩ–100 kΩ: above that, the tap sits within a few mV of the rail
   and the divider can't measure anything.
@@ -97,9 +106,9 @@ that matters:
 
 | Signal | Pin | Notes |
 |---|---|---|
-| Valve | GPIO0 | plain IO (analog alt: XTAL_32K_P / ADC1_CH0) |
-| Compression pump | GPIO1 | plain IO (analog alt: XTAL_32K_N / ADC1_CH1) |
-| Suction pump | GPIO2 | plain IO (analog alt: ADC1_CH2) |
+| Pump | GPIO0 | was the valve driver; high = running (AO3400A low-side, 10 kΩ gate pull-down) |
+| Compression valve | GPIO1 | was the compression pump driver; high = open |
+| Suction valve | GPIO2 | was the suction pump driver; high = open |
 | Glove sensor | GPIO3 | must be an **ADC1** pin (GPIO0–GPIO4); the C3's ADC2 is unusable |
 | USB D− / D+ | GPIO18 / GPIO19 | fixed; the console and flashing ride on these |
 
@@ -265,16 +274,15 @@ The C test links the real `main/glove_pump.c` against stubbed GPIO, ADC and Free
 exercises the production code, not a copy of it. Besides the parser, the pump/valve rules and
 the sensor maths it drives `hold_next()` through its whole decision table (band, dwell,
 `max_on`, crossing the target) and then runs `hold_step()` against a **simulated glove** for
-20 s — a plant that responds to the pumps at 400 Ω/tick and leaks 40 Ω/tick — asserting the
-loop settles inside the band, that the pumps are never both high during it, and that a dead
-pump or an unreadable sensor ends with the pins low and `hold=stalled`. It also checks the two
-hardware rules after **every** command path (all three named states, all three `toggle`
-steps, raising each pump, lowering each pump, uppercase, bad pin, bad level, unknown
-command, blank line): the pumps are never both high, and the valve is never left on the
-other pump's path. Verified against four deliberate mutations — a `set_pin()` that raises a
-pump without dropping the other, a `set_pin()` that forgets the valve, a `write_pins()` that
-never raises the valve, and a state table with the wrong valve value — each one aborts the
-test. Its fake GPIO also mirrors `gpio_config()`, so it fails if the pins are configured
+20 s — a plant that responds to the pump at 400 Ω/tick and leaks 40 Ω/tick — asserting the
+loop settles inside the band, that the valves are never both open during it, that the pump
+never runs with both valves shut, and that a dead pump or an unreadable sensor ends with the
+pins low and `hold=stalled`. It also checks the one hardware rule after **every** command path
+(both named states, all three `toggle` steps, opening each valve, lowering each valve, raw
+pump, uppercase, bad pin, bad level, unknown command, blank line): the valves are never both
+open. Verified by mutation — a `set_pin()` that opens a valve without closing the other, a
+`write_pins()` that never opens a valve, and a state table with the wrong valve pair each
+abort the test. Its fake GPIO also mirrors `gpio_config()`, so it fails if the pins are configured
 output-only (every readback reads 0 — that bug shipped once and was caught by the boot
 selftest on hardware).
 

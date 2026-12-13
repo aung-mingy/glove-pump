@@ -4,9 +4,11 @@
     python3 host/glove_pump_app.py
     python3 host/glove_pump_app.py --port /dev/ttyACM1
 
+One-pump box: GPIO0 pump, GPIO1 compression valve, GPIO2 suction valve.
+
 Off          everything off, all pins low
-Suction      GPIO2 (suction pump) high, valve low -> suction pump to output
-Compression  GPIO0 (valve) + GPIO1 (compression pump) high
+Suction      GPIO0 (pump) + GPIO2 (suction valve) high -> suction path
+Compression  GPIO0 (pump) + GPIO1 (compression valve) high -> compression path
 
 The window polls the device once a second and shows the state the pins are
 actually in, not what the last click intended. If the board disappears — a
@@ -28,8 +30,8 @@ import glove_pump as gp          # same directory; noqa: E402
 STATES = ("off", "suction", "compression")
 BLURB = {
     "off": "everything off",
-    "suction": "suction pump on, valve on the suction path",
-    "compression": "compression pump on, valve on the compression path",
+    "suction": "pump on, suction valve open",
+    "compression": "pump on, compression valve open",
 }
 POLL_MS = 1000                  # also the reconnect cadence: a lost board is
 REPLY_TIMEOUT = 0.3             # searched for on the next poll, ~1 s later
@@ -58,7 +60,7 @@ def parse_status(reply):
 
 
 def pins_text(pins):
-    return "valve %s · compression %s · suction %s" % (
+    return "pump %s · comp valve %s · suct valve %s" % (
         pins.get("gpio0", "?"), pins.get("gpio1", "?"), pins.get("gpio2", "?"))
 
 
@@ -82,8 +84,8 @@ def sensor_text(pins):
 
 
 def manual_command(pin, high):
-    """The wire command for a manual toggle of GPIO `pin` (0 valve, 1 compression,
-    2 suction). Straight through: the board owns the rules."""
+    """The wire command for a manual toggle of GPIO `pin` (0 pump, 1 compression
+    valve, 2 suction valve). Straight through: the board owns the rules."""
     return "set gpio %d %s" % (pin, "high" if high else "low")
 
 
@@ -95,7 +97,7 @@ def hold_text(pins):
     if target == "off":
         return "hold off"
     if target == "stalled":
-        return "hold stalled — pumps stopped (check the line, then Hold again)"
+        return "hold stalled — pump stopped (check the line, then Hold again)"
     try:
         err = int(pins.get("err", "0"))
     except ValueError:
@@ -230,15 +232,15 @@ class App:
         self.pins_label.grid(row=5, column=0, columnspan=3, sticky="w", pady=(16, 0))
 
         # Manual per-pin control. These mirror what the board reports, not what was
-        # clicked, and the firmware enforces the one real rule: raising a pump drops
-        # the other one. No version of that rule lives here, and the valve is never
-        # touched by a pump command - these boxes are independent.
+        # clicked, and the firmware enforces the one real rule: opening a valve closes
+        # the other one. No version of that rule lives here, and the pump is never
+        # touched by a valve command - those boxes are independent.
         self.pin_vars = {}
         self.manual_widgets = []
         manual = ttk.Frame(frame)
         manual.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Label(manual, text="Manual:").pack(side="left")
-        for pin, label in ((0, "Valve"), (1, "Compression"), (2, "Suction")):
+        for pin, label in ((0, "Pump"), (1, "Comp valve"), (2, "Suct valve")):
             var = tk.IntVar(value=0)
             box = ttk.Checkbutton(manual, text=label, variable=var,
                                   command=lambda p=pin: self.manual(p))
@@ -286,7 +288,7 @@ class App:
 
     def manual(self, pin):
         """A manual pin toggle: send what the box now says. The board enforces the
-        rule (raising a pump drops the other pump, and the valve is untouched), and
+        rule (opening a valve closes the other one, and the pump is untouched), and
         its reply re-syncs the boxes, so they show the rig and not the click."""
         self.tick(manual_command(pin, bool(self.pin_vars[pin].get())))
 

@@ -105,7 +105,7 @@ check("parse ERR", app.parse_status("ERR unknown command"),
       ("unknown", {}, "ERR unknown command"))
 check("parse silence", app.parse_status("")[2].startswith("no reply"), True)
 check("pins text", app.pins_text({"gpio0": "1", "gpio1": "1", "gpio2": "0"}),
-      "valve 1 · compression 1 · suction 0")
+      "pump 1 · comp valve 1 · suct valve 0")
 check("conn text: connected", app.conn_text(True, "/dev/ttyACM0", False),
       "connected · /dev/ttyACM0")
 check("conn text: searching", app.conn_text(False, "/dev/ttyACM0", True),
@@ -120,13 +120,13 @@ check("holding", app.hold_text({"hold": "12000", "err": "+320"}),
 check("holding, too open", app.hold_text({"hold": "9500", "err": "-1100"}),
       "holding at 9.5 kΩ · error -1100 Ω")
 check("stalled is called out", app.hold_text({"hold": "stalled", "err": "+2400"}),
-      "hold stalled — pumps stopped (check the line, then Hold again)")
+      "hold stalled — pump stopped (check the line, then Hold again)")
 check("no hold fields", app.hold_text({"gpio0": "0"}), "")
 
 # --- the manual pin commands -----------------------------------------
-check("raise a pump", app.manual_command(1, True), "set gpio 1 high")
-check("lower a pump", app.manual_command(2, False), "set gpio 2 low")
-check("valve", app.manual_command(0, True), "set gpio 0 high")
+check("raise the pump", app.manual_command(0, True), "set gpio 0 high")
+check("open the comp valve", app.manual_command(1, True), "set gpio 1 high")
+check("close the suct valve", app.manual_command(2, False), "set gpio 2 low")
 
 # --- the glove readout, against the wiring's two ends ------------------
 check("glove fully open (9k)", app.sensor_text({"r": "9000", "mv": "1350"}),

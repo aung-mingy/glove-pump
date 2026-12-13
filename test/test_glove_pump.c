@@ -147,15 +147,16 @@ static void reply_grab(void)
 #define SENSOR " adc=1350 mv=1350 r=9000"
 #define HOLD   " hold=off err=+0"
 
-/* The one hardware rule, checked after every command: the pumps are never both
- * high. The valve is free — `set gpio 0 …` moves it on its own. */
+/* The one hardware rule, checked after every command: the two valves are never
+ * both open - that shorts the pump's outlet back to its inlet. The pump itself is
+ * free, and raw `set gpio 0 …` drives it on its own. */
 #define EXPECT(cmd, want) do {                                          \
         SEND(cmd);                                                      \
         if (strcmp(out, want)) {                                        \
             fprintf(stderr, "\n  got  <%s>\n  want <%s>\n", out, want); \
         }                                                               \
         assert(!strcmp(out, want));                                     \
-        assert(!(level[PIN_COMP] && level[PIN_SUCT]));                  \
+        assert(!(level[PIN_VCOMP] && level[PIN_VSUCT]));                  \
     } while (0)
 
 int main(void)
@@ -170,8 +171,8 @@ int main(void)
     gpio_config(&gpio_pins_cfg);
     hold_lock = xSemaphoreCreateMutex();
     write_pins(false, false, false);
-    assert(gpio_get_level(PIN_VALVE) == 0 && gpio_get_level(PIN_COMP) == 0 &&
-           gpio_get_level(PIN_SUCT) == 0);
+    assert(gpio_get_level(PIN_PUMP) == 0 && gpio_get_level(PIN_VCOMP) == 0 &&
+           gpio_get_level(PIN_VSUCT) == 0);
 
     /* --- the glove sensor --------------------------------------------- */
     sense_init();
@@ -202,43 +203,44 @@ int main(void)
     SEND("status");                             /* startup state: off */
     assert(!strcmp(out, "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD));
 
-    /* The three named states */
-    EXPECT("suction\n", "OK suction gpio0=0 gpio1=0 gpio2=1" SENSOR HOLD);
+    /* The two pumping states: one pump, the valve pair picks the path */
+    EXPECT("suction\n", "OK suction gpio0=1 gpio1=0 gpio2=1" SENSOR HOLD);
     EXPECT("compression\n", "OK compression gpio0=1 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("COMPRESSION\n", "OK compression gpio0=1 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("off\n", "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD);
 
     /* toggle cycles off -> suction -> compression -> off */
-    EXPECT("toggle\n", "OK suction gpio0=0 gpio1=0 gpio2=1" SENSOR HOLD);
+    EXPECT("toggle\n", "OK suction gpio0=1 gpio1=0 gpio2=1" SENSOR HOLD);
     EXPECT("toggle\n", "OK compression gpio0=1 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("toggle\n", "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD);
 
-    /* raw pin commands: raising a pump drops the other one and nothing else —
-     * the valve is not touched, so these read back as "raw" combinations */
+    /* raw pin commands: opening a valve closes the other one and nothing else —
+     * the pump stays where it is, so these read back as "raw" combinations */
     EXPECT("set gpio 1 high\n", "OK raw gpio0=0 gpio1=1 gpio2=0" SENSOR HOLD);
-    EXPECT("set gpio 2 high\n", "OK suction gpio0=0 gpio1=0 gpio2=1" SENSOR HOLD);
+    EXPECT("set gpio 2 high\n", "OK raw gpio0=0 gpio1=0 gpio2=1" SENSOR HOLD);
     EXPECT("set gpio 2 low\n", "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD);
 
-    /* the valve moves only when it is set, and stays put through pump changes:
-     * that is the handle for checking which pump a valve level actually routes */
+    /* the pump moves only when it is set, and stays put through valve changes:
+     * that is the handle for checking which way each valve actually routes */
     EXPECT("set gpio 0 high\n", "OK raw gpio0=1 gpio1=0 gpio2=0" SENSOR HOLD);
-    EXPECT("set gpio 2 high\n", "OK raw gpio0=1 gpio1=0 gpio2=1" SENSOR HOLD);
+    EXPECT("set gpio 2 high\n", "OK suction gpio0=1 gpio1=0 gpio2=1" SENSOR HOLD);
     EXPECT("set gpio 1 high\n", "OK compression gpio0=1 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("set gpio 1 low\n", "OK raw gpio0=1 gpio1=0 gpio2=0" SENSOR HOLD);
     EXPECT("set gpio 0 low\n", "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD);
     EXPECT("set gpio 0 high\n", "OK raw gpio0=1 gpio1=0 gpio2=0" SENSOR HOLD);
 
-    /* valve low with compression running is now reachable too */
+    /* neither valve open with the pump running is reachable too (both closed =
+     * deadheaded, which is what raw probing is for) */
     EXPECT("set gpio 0 low\n", "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD);
     EXPECT("set gpio 1 high\n", "OK raw gpio0=0 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("set gpio 0 high\n", "OK compression gpio0=1 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("off\n", "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD);
 
-    /* both pumps can never be high: each raise drops the other, and the valve
-     * is left exactly where it was set */
+    /* the valves can never be both open: each raise drops the other, and the
+     * pump is left exactly where it was set */
     EXPECT("set gpio 0 high\n", "OK raw gpio0=1 gpio1=0 gpio2=0" SENSOR HOLD);
     EXPECT("set gpio 1 high\n", "OK compression gpio0=1 gpio1=1 gpio2=0" SENSOR HOLD);
-    EXPECT("set gpio 2 high\n", "OK raw gpio0=1 gpio1=0 gpio2=1" SENSOR HOLD);
+    EXPECT("set gpio 2 high\n", "OK suction gpio0=1 gpio1=0 gpio2=1" SENSOR HOLD);
     EXPECT("set gpio 1 high\n", "OK compression gpio0=1 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("set gpio 0 low\n", "OK raw gpio0=0 gpio1=1 gpio2=0" SENSOR HOLD);
     EXPECT("off\n", "OK off gpio0=0 gpio1=0 gpio2=0" SENSOR HOLD);
@@ -268,13 +270,13 @@ int main(void)
     reply_reset();
     SEND("\r\n");                            /* half of a CRLF: silence, no state change */
     assert(!strcmp(out, ""));
-    assert(level[PIN_VALVE] == 0 && level[PIN_COMP] == 0 && level[PIN_SUCT] == 0);
+    assert(level[PIN_PUMP] == 0 && level[PIN_VCOMP] == 0 && level[PIN_VSUCT] == 0);
 
     /* every state in the table is reachable and reads back as itself */
     for (int i = 0; i < N_STATES; i++) {
-        write_pins(STATES[i].valve, STATES[i].comp, STATES[i].suct);
+        write_pins(STATES[i].pump, STATES[i].comp, STATES[i].suct);
         assert(current_state() == i);
-        assert(!(level[PIN_COMP] && level[PIN_SUCT]));
+        assert(!(level[PIN_VCOMP] && level[PIN_VSUCT]));
     }
     /* hold maps actions to table rows by index, so pin the names down */
     assert(!strcmp(STATES[action_state(ACT_OFF)].name, "off"));
@@ -327,13 +329,12 @@ int main(void)
                          (SENSE_SERIES_OHMS + r));
         fake_ticks += HOLD_TICK_MS;
         hold_step();
-        assert(!(level[PIN_COMP] && level[PIN_SUCT]));      /* the invariant, live */
-        assert(!level[PIN_COMP] || level[PIN_VALVE]);       /* valve follows */
-        assert(!level[PIN_SUCT] || !level[PIN_VALVE]);
-        if (level[PIN_SUCT]) {
+        assert(!(level[PIN_VCOMP] && level[PIN_VSUCT]));    /* the invariant, live */
+        assert(!level[PIN_PUMP] || level[PIN_VCOMP] || level[PIN_VSUCT]);  /* pump needs a path */
+        if (level[PIN_PUMP] && level[PIN_VSUCT]) {
             r -= BITE;                  /* suction opens the glove: R falls */
             duty++;
-        } else if (level[PIN_COMP]) {
+        } else if (level[PIN_PUMP]) {
             r += BITE;
             duty++;
         } else {
@@ -371,7 +372,7 @@ int main(void)
         hold_step();
     }
     assert(hold_target == 0 && hold_stalled);
-    assert(level[PIN_COMP] == 0 && level[PIN_SUCT] == 0 && level[PIN_VALVE] == 0);
+    assert(level[PIN_VCOMP] == 0 && level[PIN_VSUCT] == 0 && level[PIN_PUMP] == 0);
 
     /* an unreadable sensor stops the loop rather than pumping blind */
     fake_ticks = 0;
@@ -384,7 +385,7 @@ int main(void)
     fake_ticks += HOLD_TICK_MS;
     hold_step();
     assert(hold_target == 0 && hold_stalled);
-    assert(level[PIN_COMP] == 0 && level[PIN_SUCT] == 0);
+    assert(level[PIN_VCOMP] == 0 && level[PIN_VSUCT] == 0);
     fake_raw = 1350;
 
     /* manual commands take the rig back from the loop */

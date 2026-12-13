@@ -61,20 +61,24 @@ Options may go before or after the command words.
 Case-insensitive. The three state names are passed straight through; `gpio` is optional on
 `set`, and `gpio0` / `gpio1` / `gpio2` are accepted as one word.
 
+On the one-pump box (`two-valves` branch): GPIO0 pump, GPIO1 compression valve, GPIO2 suction
+valve.
+
 | You type | Wire command | Result |
 |---|---|---|
 | `off` | `off` | all pins low |
-| `suction` | `suction` | GPIO2 high, valve low |
-| `compression` | `compression` | GPIO0 (valve) and GPIO1 (compression pump) high |
+| `suction` | `suction` | pump high, suction valve open, compression valve shut |
+| `compression` | `compression` | pump high, compression valve open, suction valve shut |
 | `toggle` | `toggle` | next state: off → suction → compression → off |
-| `set 1 high` | `set gpio 1 high` | GPIO1 high, GPIO2 dropped, valve moved high |
-| `set gpio 2 high` | `set gpio 2 high` | GPIO2 high, GPIO1 dropped, valve moved low |
-| `set gpio1 low` | `set gpio 1 low` | GPIO1 low, valve and GPIO2 left as they are |
-| `set 0 low` | `set gpio 0 low` | valve low |
+| `set 0 high` | `set gpio 0 high` | pump high, valves untouched |
+| `set 1 high` | `set gpio 1 high` | compression valve open, GPIO2 dropped, pump untouched |
+| `set gpio 2 high` | `set gpio 2 high` | suction valve open, GPIO1 dropped, pump untouched |
+| `set gpio1 low` | `set gpio 1 low` | compression valve shut, pump and GPIO2 as they are |
 | `status` | `status` | report state and pin levels, change nothing |
 
-The pumps are never both high and the valve is never left on the other pump's path; no
-command can produce either. `set gpio …` is raw bench access — prefer the three state names.
+The two valves are never both open — no command can produce that, and the pump is stopped
+whenever a valve moves. `set gpio …` is raw bench access: it leaves the pump alone, so it can
+produce the pump-with-both-valves-shut combination. Prefer the state names.
 
 Anything else is rejected locally, before the port is opened:
 
@@ -219,7 +223,8 @@ No board required.
 
 ## Desktop app (tkinter) — glove_pump_app.py
 
-One window, three buttons, one per state, the live pin levels, and the glove reading. It polls
+One window, three buttons, one per state, the live pin levels (`pump · comp valve · suct
+valve` on the one-pump box), and the glove reading. It polls
 the device once a second and renders the answer, so the window shows what the pins actually
 are rather than what the last click intended — move the rig from the CLI and the window
 follows.
@@ -228,11 +233,11 @@ follows.
 ┌────────────────────────────────────────────────┐
 │ GLOVE-PUMP                                     │
 │ compression                                    │
-│ compression pump on, valve on the …            │
+│ pump on, compression valve open                │
 │ ┌────────┐ ┌─────────┐ ┌─────────────────────┐ │
 │ │  Off   │ │ Suction │ │     Compression     │ │  <- current state filled green,
 │ └────────┘ └─────────┘ └─────────────────────┘ │     others still clickable
-│ valve 1 · compression 1 · suction 0            │
+│ pump 1 · comp valve 1 · suct valve 0           │
 │ glove 13.1 kΩ · 37% closed (1655 mV)           │  <- from the GPIO3 divider
 │ connected · /dev/ttyACM0      [Search for device] │
 └────────────────────────────────────────────────┘
@@ -245,16 +250,17 @@ on the firmware; the app only formats it and flags the two degenerate cases: `r=
 reading — check the GPIO3 wiring") and anything above 100 kΩ ("open circuit").
 
 **Manual pins.** The `Manual:` boxes send `set gpio 0|1|2 high|low` directly — one per line
-(valve, compression, suction). They are a readout as well as a control: each box is set from the
-board's reply, so when you raise a pump the box for the pump the firmware dropped goes clear on
-its own. Nothing about the never-both-pumps rule is implemented in the app — it is enforced on
-the board, for every client, and the app just shows the result. Lowering a pin is local, so
-(valve high, both pumps low) is reachable and reads back as state `raw`.
+(pump, comp valve, suct valve). They are a readout as well as a control: each box is set from
+the board's reply, so when you open one valve the box for the other one clears itself. Nothing
+about the never-both-open rule is implemented in the app — it is enforced on the board, for
+every client, and the app just shows the result. Lowering a pin is local, so the combinations
+the states don't cover (pump with both valves shut, a valve open with the pump off) read back
+as state `raw`.
 
 **Hold controls.** Type a target in kΩ and press **Hold**; **Release** sends `hold off`. The
 loop runs on the board (see the top-level README), so this window is only a monitor: closing
 it, or the laptop sleeping, does not stop the hold. The readout line shows
-`holding at 12.0 kΩ · error +230 Ω`, or `hold stalled — pumps stopped …` if the firmware gave
+`holding at 12.0 kΩ · error +230 Ω`, or `hold stalled — pump stopped …` if the firmware gave
 up because pumping stopped making progress. Input is validated here before anything is sent
 (a number of kΩ between 1 and 100) — a typo cannot turn into a command.
 
