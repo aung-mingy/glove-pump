@@ -1,10 +1,10 @@
-CONFIG_IDF_TARGET="esp32c3"
+CONFIG_IDF_TARGET="esp32s3"
 
 # Console/command channel on the chip's native USB-Serial-JTAG peripheral
-# (GPIO18/19) -> host sees a CDC-ACM port (/dev/ttyACM0). No UART, no bridge chip.
+# (GPIO19/20) -> host sees a CDC-ACM port (/dev/ttyACM0). No UART, no bridge chip.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
-# DevKitM-1/DevKitC-1 boards carry 4 MB. Without this the image header says 2 MB
+# Most S3 dev boards carry 4 MB. Without this the image header says 2 MB
 # and the ROM warns "Detected size(4096k) larger than the size in the binary
 # image header(2048k)".
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

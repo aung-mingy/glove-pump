@@ -14,14 +14,16 @@
 #include "stubs.h"                      /* types + fakes, before the firmware */
 
 /* --- fake GPIO -------------------------------------------------------- */
-static int level[3];
-static int input_enabled[3];
+/* Wide enough for the S3's high GPIO numbers (the rig sits on 4-7). */
+#define N_FAKE_PINS 8
+static int level[N_FAKE_PINS];
+static int input_enabled[N_FAKE_PINS];
 
 /* Mirrors gpio_config(): the mode decides whether the input buffer is on, and
  * an output-only pad (GPIO_MODE_OUTPUT, no input bit) reads back 0 for ever. */
 esp_err_t gpio_config(const gpio_config_t *cfg)
 {
-    for (int pin = 0; pin < 3; pin++) {
+    for (int pin = 0; pin < N_FAKE_PINS; pin++) {
         if (cfg->pin_bit_mask & (1ULL << pin)) {
             input_enabled[pin] = (cfg->mode & GPIO_MODE_DEF_INPUT) != 0;
         }

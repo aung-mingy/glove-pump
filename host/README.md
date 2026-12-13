@@ -1,6 +1,6 @@
 # host tools — CLI and desktop app
 
-Two clients for the ESP32-C3 firmware in this repo, both over its USB serial port:
+Two clients for the ESP32-S3 firmware in this repo, both over its USB serial port:
 
 | File | What |
 |---|---|
@@ -61,8 +61,9 @@ Options may go before or after the command words.
 Case-insensitive. The three state names are passed straight through; `gpio` is optional on
 `set`, and `gpio0` / `gpio1` / `gpio2` are accepted as one word.
 
-On the one-pump box (`two-valves` branch): GPIO0 pump, GPIO1 compression valve, GPIO2 suction
-valve.
+On the new S3 board (`two-valves` branch): GPIO7 pump, GPIO4 compression valve, GPIO5 suction
+valve, GPIO6 sensor. Raw pin numbers below are still the wire's gpio0/gpio1/gpio2 reply fields,
+which are positional — on this board gpio0 is GPIO7, gpio1 is GPIO4, gpio2 is GPIO5.
 
 | You type | Wire command | Result |
 |---|---|---|
@@ -200,15 +201,15 @@ A silent device costs one `--timeout` and returns `""`.
 | `no reply from device (wrong port, or firmware not running)` | wrong port (see the UART caveat below), firmware not flashed, or the board is held in reset. Raise `--timeout` if the device is slow, lower it if you want fast failures |
 | Reply arrives but the pump doesn't move | pins are driven — check the wiring against the GPIO table in the top-level README |
 | `r=9000`…`r=20000` never changes | sensor not on GPIO3 (an ADC1 pin), or the wire isn't making contact — see the bring-up checks in the top-level README |
-| `mv` / `r` move when you press Suction or Compression | the sensor is sharing a pin with a pump output (on the C3 the SPI MISO default is GPIO2, our suction line). Move the wire |
+| `mv` / `r` move when you press Suction or Compression | the sensor is sharing a pin with a driven output (4, 5 or 7). Move the wire |
 | Works after a manual reset, not after flashing | the port was reopened by the flasher mid-run; just re-run the command |
 | `device disconnected: [Errno 5] Input/output error` | the board vanished mid-command (cable, power, hub). Re-run; the desktop app flags and recovers from this on its own |
 | `OSError: [Errno 16] Device or resource busy` | something else holds the port — a serial monitor, or a second copy of the CLI / app. One process per port |
 
-**Wrong-port trap:** on an ESP32-C3-DevKitM-1/DevKitC-1, the connector silked **UART** goes
+**Wrong-port trap:** on an ESP32-S3 dev board, the connector silked **UART** goes
 through a USB-UART bridge chip and is *not* where the firmware's console lives. The firmware
-only talks on the port wired to GPIO18/19, silked **USB**. On the UART port you get a port
-that opens fine and never answers.
+only talks on the port wired to GPIO19/20 (USB-Serial-JTAG), silked **USB**. On the UART port
+you get a port that opens fine and never answers.
 
 ## Verifying the script itself
 

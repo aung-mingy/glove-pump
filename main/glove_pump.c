@@ -1,13 +1,13 @@
 /*
- * glove-pump — ESP32-C3 pump/valve controller over the native USB serial port.
+ * glove-pump — ESP32-S3 pump/valve controller over the native USB serial port.
  *
  * Rig, second generation ("one-pump box"): one pump moves the air and two
  * solenoid valves pick the path. The PCB's three drivers kept their wiring, so
  * the roles moved with the hardware:
  *
- *   GPIO0  pump               was the valve driver:     high = pump running
- *   GPIO1  compression valve  was the compression pump: high = open
- *   GPIO2  suction valve      was the suction pump:     high = open
+ *   GPIO7  pump        high = running
+ *   GPIO4  compression valve   high = open
+ *   GPIO5  suction valve       high = open
  *
  * All three are AO3400A low-side switches with a 10k pull-down on the gate, so
  * high = device on. With one pump, having both valves open shorts its outlet
@@ -25,20 +25,13 @@
  * stopped, so it can be checked.
  *
  * Input:
- *   GPIO3  glove sensor, ADC1 channel 3 — `A3` on a Super Mini. Voltage divider:
- *          3.3 V --[13 kOhm]-- tap --[R_var]-- GND, so
+ *   GPIO6  glove sensor, ADC1 channel 5 (on an S3, channel N is GPIO N+1).
+ *          Voltage divider: 3.3 V --[13 kOhm]-- tap --[R_var]-- GND, so
  *          mv = 3300 * R / (13000 + R)  and  R = 13000 * mv / (3300 - mv).
  *          ~9 kOhm with the glove fully open (~1350 mV), ~20 kOhm fully closed
  *          (~2000 mV).
- *          GPIO4 (`A4`) is the other free ADC1 pin and was tried first: the ADC
- *          read ~600 mV on a node a multimeter measured at 1.5 V. It is `MTMS`,
- *          so the JTAG pad config is the one difference that isn't electrical,
- *          hence A3.
- *          Must be an ADC1 pin (GPIO0-GPIO4). The ESP32-C3's ADC2 is not
- *          supported by the ADC driver at all — SOC_ADC_DIG_SUPPORTED_UNIT() is
- *          true for unit 0 only, "ADC2 oneshot mode is no longer supported, due
- *          to hardware limitation" — so the A5/GPIO5 pin on a Super Mini cannot
- *          be read, however it is wired.
+ *          Must stay on ADC1: ADC1 is GPIO1-GPIO10 on an S3, and ADC2 shares
+ *          its pins with the radio/PSRAM on some modules.
  *
  * Commands (case-insensitive):
  *   off | suction | compression   go to that state
@@ -78,16 +71,15 @@
 #include "freertos/task.h"
 #include "soc/soc_caps.h"
 
-#define PIN_PUMP  GPIO_NUM_0    /* was the valve on the two-pump box */
-#define PIN_VCOMP GPIO_NUM_1    /* was the compression pump */
-#define PIN_VSUCT GPIO_NUM_2    /* was the suction pump */
-#define PIN_SENSE GPIO_NUM_3
+#define PIN_PUMP  GPIO_NUM_7
+#define PIN_VCOMP GPIO_NUM_4    /* compression valve */
+#define PIN_VSUCT GPIO_NUM_5    /* suction valve */
+#define PIN_SENSE GPIO_NUM_6
 
-/* Sensor front end. ADC1 only: the C3's ADC2 is not supported by the ADC driver
- * (see the file header), so GPIO5/A5 is unusable even though the board labels it
- * "A5". GPIO0-GPIO4 are the ADC1 pins, and three of them are the pump outputs. */
+/* Sensor front end. ADC1 only (see the file header). On an S3, ADC1 channel N is
+ * GPIO N+1, which is what the assert below enforces. */
 #define SENSE_UNIT        ADC_UNIT_1
-#define SENSE_CHANNEL     ADC_CHANNEL_3
+#define SENSE_CHANNEL     ADC_CHANNEL_5
 #define SENSE_ATTEN       ADC_ATTEN_DB_12      /* the tap sits at 1.35-2.0 V */
 #define SENSE_SERIES_OHMS 13000                /* the fixed resistor */
 #define SENSE_VCC_MV      3300                 /* the 3.3 V rail, as wired */
@@ -103,13 +95,15 @@
 #endif
 _Static_assert(PIN_SENSE != PIN_PUMP && PIN_SENSE != PIN_VCOMP && PIN_SENSE != PIN_VSUCT,
                "the sensor and an output cannot share a pin");
-/* On the ESP32-C3, ADC1 channel N is GPIO N (soc/adc_channel.h), so the pin and
+/* On the ESP32-S3, ADC1 channel N is GPIO N+1 (soc/adc_channel.h), so the pin and
  * the channel must move together. Change one and you'd silently read a floating
  * pad: watch for mv=0/mv=3300, which looks exactly like bad wiring.
  * (cast: adc_channel_t vs gpio_num_t are different enums, and IDF builds with
  * -Werror=enum-compare) */
-_Static_assert((int)SENSE_UNIT == (int)ADC_UNIT_1 && (int)SENSE_CHANNEL == (int)PIN_SENSE,
-               "SENSE_CHANNEL must be the ADC1 channel for PIN_SENSE (C3: channel == GPIO)");
+_Static_assert((int)SENSE_UNIT == (int)ADC_UNIT_1 &&
+               (int)SENSE_CHANNEL == (int)PIN_SENSE - 1 &&
+               (int)SENSE_CHANNEL < SOC_ADC_CHANNEL_NUM(ADC_UNIT_1),
+               "SENSE_CHANNEL must be the ADC1 channel for PIN_SENSE (S3: channel == GPIO - 1)");
 
 /* Hold: keep the sensor near a target the host sets. The pump is on/off, so
  * this is a deadband plus dwell times, not PID - the leak does the work in the
@@ -183,7 +177,7 @@ static void sense_init(void)
     esp_err_t err = adc_oneshot_new_unit(&unit, &sense_adc);
     if (err != ESP_OK) {
         /* Name the error: "adc unit not supported" here means the pin is on an
-         * ADC unit this chip's driver refuses (on the C3, that's ADC2 = GPIO5). */
+         * ADC unit this chip's driver refuses (the driver runs ADC1 only). */
         ESP_LOGW(TAG, "sensor: adc unit %d unavailable (%s) — reporting r=-1",
                  SENSE_UNIT + 1, esp_err_to_name(err));
         return;
@@ -199,8 +193,8 @@ static void sense_init(void)
         return;
     }
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
-    /* ESP32-C3 uses curve fitting (ESP32 uses line fitting — the scheme header
-     * is per-target). Needs the chip's eFuse calibration values. */
+    /* The S3 uses curve fitting (the classic ESP32 uses line fitting — the
+     * scheme header is per-target). Needs the chip's eFuse calibration values. */
     adc_cali_curve_fitting_config_t cali = {
         .unit_id = SENSE_UNIT,
         .chan = SENSE_CHANNEL,

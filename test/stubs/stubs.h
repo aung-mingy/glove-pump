@@ -18,6 +18,9 @@ typedef int esp_err_t;
 #define GPIO_NUM_2 2
 #define GPIO_NUM_3 3
 #define GPIO_NUM_4 4
+#define GPIO_NUM_5 5
+#define GPIO_NUM_6 6
+#define GPIO_NUM_7 7
 #define GPIO_MODE_DEF_INPUT 1
 #define GPIO_MODE_OUTPUT 2
 #define GPIO_MODE_INPUT_OUTPUT 3
@@ -74,19 +77,24 @@ void usb_serial_jtag_vfs_set_rx_line_endings(esp_line_endings_t mode);
 
 /* --- esp_adc (sensor front end) --------------------------------------- */
 /* Mirrors IDF: adc_unit_t and adc_channel_t are 0-based enums (ADC_UNIT_1 == 0),
- * and soc_caps gates which units the driver will accept at all. The C3's real
- * caps are reproduced here: unit 0 only, 5 channels on unit 0 and 1 on unit 1 —
- * that's what makes an ADC2 pin a *driver* error on a C3, not a wiring problem. */
+ * and soc_caps gates which units the driver will accept at all. The S3's real
+ * caps are reproduced here: ADC1 has 10 channels (GPIO1-GPIO10), and the driver
+ * only accepts unit 0. */
 #define ADC_UNIT_1 0
 #define ADC_UNIT_2 1
-/* ADC1 has 5 channels on the C3 (GPIO0-GPIO4), ADC2 has 1 (GPIO5) — define the
- * whole range, or a stub that only knows the channels we happen to use will
- * reject a legal pin swap. */
+/* Define the whole ADC1 range, or a stub that only knows the channels we happen
+ * to use will reject a legal pin swap. */
 #define ADC_CHANNEL_0 0
 #define ADC_CHANNEL_1 1
 #define ADC_CHANNEL_2 2
 #define ADC_CHANNEL_3 3
 #define ADC_CHANNEL_4 4
+#define ADC_CHANNEL_5 5
+#define ADC_CHANNEL_6 6
+#define ADC_CHANNEL_7 7
+#define ADC_CHANNEL_8 8
+#define ADC_CHANNEL_9 9
+#define SOC_ADC_CHANNEL_NUM(unit) 10    /* constant, so _Static_assert can use it */
 #define ADC_ATTEN_DB_12 3
 #define ADC_BITWIDTH_DEFAULT 12
 #define ADC_ULP_MODE_DISABLE 0

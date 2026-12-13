@@ -1,6 +1,6 @@
 # glove-pump
 
-ESP32-C3 firmware that takes commands over its **native USB serial port** and drives a
+ESP32-**S3** firmware that takes commands over its **native USB serial port** and drives a
 pump/valve rig. Two host clients are included: a CLI and a desktop app.
 
 This branch (`two-valves`) is for the **second-generation box**: one pump moves the air and
@@ -8,18 +8,20 @@ two solenoid valves pick the path. The PCB's three drivers kept their wiring, so
 moved with the hardware:
 
 ```
-host  ──USB CDC-ACM──▶  ESP32-C3  ──▶  GPIO0  pump               (was the valve)
- glove_pump.py                  ──▶  GPIO1  compression valve  (was the compression pump)
- glove_pump_app.py              ──▶  GPIO2  suction valve      (was the suction pump)
+host  ──USB CDC-ACM──▶  ESP32-S3  ──▶  GPIO7  pump (AO3400A low-side switch)
+ glove_pump.py                  ──▶  GPIO4  compression valve
+ glove_pump_app.py              ──▶  GPIO5  suction valve
+                                ──▶  GPIO6  glove sensor (ADC1_CH5)
 ```
 
-`main` is the two-pump box, `one-pump` the single-valve sketch (wrong model — ignore it).
+`main` is the old two-pump box on a C3 Super Mini; this branch is a new board — ESP32-S3,
+pins 4–7 — so the target, the pins and the sensor channel all moved.
 
 ## Two states
 
 One pump, so the valve pair always has exactly one side open while it runs:
 
-| State | GPIO0 pump | GPIO1 comp valve | GPIO2 suct valve | What it does |
+| State | GPIO7 pump | GPIO4 comp valve | GPIO5 suct valve | What it does |
 |---|---|---|---|---|
 | `off` | 0 | 0 | 0 | everything off, both valves shut |
 | `suction` | 1 | 0 | 1 | suction valve open, pump on |
@@ -106,31 +108,30 @@ matters:
 
 | Signal | Pin | Notes |
 |---|---|---|
-| Pump | GPIO0 | was the valve driver; high = running (AO3400A low-side, 10 kΩ gate pull-down) |
-| Compression valve | GPIO1 | was the compression pump driver; high = open |
-| Suction valve | GPIO2 | was the suction pump driver; high = open |
-| Glove sensor | GPIO3 | must be an **ADC1** pin (GPIO0–GPIO4); the C3's ADC2 is unusable |
-| USB D− / D+ | GPIO18 / GPIO19 | fixed; the console and flashing ride on these |
+| Pump | GPIO7 | high = running (AO3400A low-side, 10 kΩ gate pull-down) |
+| Compression valve | GPIO4 | high = open |
+| Suction valve | GPIO5 | high = open |
+| Glove sensor | GPIO6 | **ADC1_CH5** — on an S3, channel N is GPIO N+1 |
+| USB D− / D+ | GPIO19 / GPIO20 | fixed; the console and flashing ride on these |
 
-Plug the host into the USB port wired to **GPIO18/19**. On an ESP32-C3-DevKitM-1/DevKitC-1
-that is the connector silked **USB**; the other one (**UART**) goes through a USB-UART bridge
-chip and does not carry this console. Host side it shows up as `/dev/ttyACM0` (CDC-ACM —
+Plug the host into the USB port wired to **GPIO19/20** — on an S3 that is the USB-Serial-JTAG
+peripheral, so the console needs no bridge chip. Plain USB-OTG (also on 19/20 on many modules)
+is a *different* controller and does not carry this console: if the port enumerates but the
+board is silent, you're on the wrong one. Host side it shows up as `/dev/ttyACM0` (CDC-ACM —
 baud rate is ignored, any value works).
 
 Two chip notes:
-- GPIO2 is a boot strapping pin, but per the [ESP32-C3 datasheet](https://www.espressif.com/sites/default/files/documentation/esp32-c3_datasheet_en.pdf)
-  (§3, Table 3-3) it **does not determine the boot mode** — Espressif only recommends pulling
-  it up to avoid reset-time glitches. Free to use as an output once the chip is up; don't add
-  a strong external pull-down.
-- GPIO0/GPIO1 are `XTAL_32K_P`/`XTAL_32K_N` (§2, Table 2-6). If your board fits an external
-  32.768 kHz crystal on those pins, don't drive them. The Espressif devkits don't.
+- GPIO4, GPIO5 and GPIO7 are plain IO on an S3. They are not strapping pins (those are GPIO0,
+  GPIO3, GPIO45, GPIO46) and not USB pins, so all three are free at boot.
+- GPIO6 is ADC1_CH5. ADC1 is GPIO1–GPIO10; the firmware builds with an assert that the sensor
+  pin and channel move together, so a pin swap can't silently read a floating pad.
 
 ## Glove sensor
 
 A variable resistor across a fixed 13 kΩ, tapped by the ADC:
 
 ```
-3V3 ──[13 kΩ]──┬── GPIO3 (ADC1_CH3)
+3V3 ──[13 kΩ]──┬── GPIO6 (ADC1_CH5)
                │
              [R_var]        R_var ≈ 9 kΩ  glove fully open  → ~1350 mV
                │            R_var ≈ 20 kΩ glove fully closed → ~2000 mV
@@ -146,30 +147,17 @@ knows about your rig, they live in `host/glove_pump_app.py` as `GLOVE_OPEN_OHMS`
 `GLOVE_CLOSED_OHMS` — measure your own ends and set them there. `r` saturates at 999999 Ω
 (open circuit / no sensor) and is −1 if the ADC read itself failed.
 
-**The sensor has to land on an ADC1 pin: GPIO0–GPIO4.** On the ESP32-C3 the ADC driver
-supports unit 1 only. The C3's own `soc_caps.h` says so —
-`SOC_ADC_DIG_SUPPORTED_UNIT(UNIT)` is `((UNIT == 0) ? 1 : 0)` — and IDF's ADC example skips
-ADC2 for this target with *"On ESP32C3, ADC2 is no longer supported, due to its HW
-limitation."* The datasheet agrees: ADC2 is not factory-calibrated, and the errata list
-"ADC2 of some chip revisions is not operable".
+**The sensor has to land on an ADC1 pin.** ADC1 on an S3 is GPIO1–GPIO10, and this board
+uses **GPIO6 = ADC1_CH5**. The driver runs ADC1 only — `SOC_ADC_DIG_SUPPORTED_UNIT(UNIT)` is
+`((UNIT == 0) ? 1 : 0)` in the S3's own `soc_caps.h` — so `adc_oneshot_new_unit()` fails with
+`adc unit not supported` on ADC2, and the firmware would report `adc=-1 mv=-1 r=-1`.
 
-So **GPIO5 — the pin an ESP32-C3 Super Mini labels `IO5 / A5 · MISO` — cannot be read at
-all**, however correctly it is wired. `adc_oneshot_new_unit()` fails with
-`ESP_ERR_INVALID_ARG: adc unit not supported`, and the firmware reports
-`adc=-1 mv=-1 r=-1` with a `sensor: adc unit 2 unavailable` warning in the boot log. The `A`
-labels are the board vendor's, not the driver's. Nothing about that pin is a wiring fault,
-and there is no workaround: ADC2 is unusable on this chip.
-
-GPIO0/1/2 are the valve and pumps, so the free ADC1 pins are GPIO3 (`A3`) and GPIO4 (`A4`).
-This rig uses **GPIO3 (`A3`)**. GPIO4 was tried first and read ~600 mV on a node a multimeter
-measured at 1.5 V — GPIO4 is `MTMS`, so its JTAG pad configuration is the one thing about it
-that isn't ordinary electrical behaviour, and A3 has no such role. To switch back: move the wire,
-then change `PIN_SENSE` and `SENSE_CHANNEL` **together** (the build asserts the pair matches;
-changing one silently reads a floating pad and looks exactly like bad wiring). Both of the
-mistakes that cost a debugging session are build errors: an unsupported ADC
-unit trips an `#error`, and putting the sensor on a pump pin trips a `_Static_assert`. Putting it
-on GPIO0-2 would be worse than useless anyway — the pad is driven there, and
-`adc_oneshot_config_channel()` would disable that output and leave the pump line floating.
+To move the wire, change `PIN_SENSE` and `SENSE_CHANNEL` **together**: the build asserts
+channel == pin − 1 (the S3 mapping; it was channel == pin on the C3) and that the channel is
+in range. Getting it wrong silently reads a floating pad, which looks exactly like bad wiring.
+Putting the sensor on a driven pin (4, 5 or 7) is worse than useless — the pad is driven
+there, and `adc_oneshot_config_channel()` would disable that output and leave the line
+floating — so that combination is a `_Static_assert` too.
 
 Bring-up check, in order:
 1. `glove_pump.py status` with the glove open, then closed — `mv` should land near 1350 → 2000
@@ -202,13 +190,13 @@ Notes:
 ```bash
 export IDF_PYTHON_ENV_PATH=~/.espressif/python_env/idf5.5_py3.10_env
 source ~/.espressif/v5.5.4/esp-idf/export.sh
-idf.py set-target esp32c3          # fresh clone only
+idf.py set-target esp32s3          # fresh clone only
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
 Console config lives in `sdkconfig.defaults`: `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`
-(GPIO18/19, no bridge chip). To use the bridged UART port instead, swap that for
+(GPIO19/20, no bridge chip). To use the bridged UART port instead, swap that for
 `CONFIG_ESP_CONSOLE_UART_DEFAULT=y` — the firmware code is unchanged.
 
 ## Host CLI
@@ -326,7 +314,7 @@ blip at power-on.
   `examples/system/console/advanced`.
 - 4 MB flash is configured in `sdkconfig.defaults`; otherwise the ROM warns that the image
   header says 2 MB on a 4 MB part. Editing `sdkconfig.defaults` does **not** update an
-  existing `sdkconfig` — `rm -rf build sdkconfig` and re-run `idf.py set-target esp32c3`
+  existing `sdkconfig` — `rm -rf build sdkconfig` and re-run `idf.py set-target esp32s3`
   after changing it.
 - If stdin errors or hits EOF, the firmware clears the error and retries rather than idling
   for ever, so closing the host port doesn't need a board reset.
